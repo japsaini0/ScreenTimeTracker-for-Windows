@@ -8,6 +8,8 @@ use crate::startup::{is_startup_enabled, toggle_startup};
 use crate::tracker::TrackerState;
 
 const UI_HTML: &str = include_str!("ui.html");
+const UI_CSS: &str = include_str!("ui.css");
+const UI_JS: &str = include_str!("ui.js");
 const FAVICON_ICO: &[u8] = include_bytes!("../app_icon.ico");
 
 fn respond_with(request: Request, body: String, content_type: &[u8]) {
@@ -29,17 +31,8 @@ fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
     })
 }
 
-pub fn start_server(db: Arc<Database>, state: Arc<Mutex<TrackerState>>, port: u16) {
+pub fn start_server(db: Arc<Database>, state: Arc<Mutex<TrackerState>>, server: Server) {
     thread::spawn(move || {
-        let addr = format!("127.0.0.1:{}", port);
-        let server = match Server::http(&addr) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("Failed to bind server to {}: {}", addr, e);
-                return;
-            }
-        };
-
         for request in server.incoming_requests() {
             let url = request.url().to_string();
             let method = request.method().as_str().to_uppercase();
@@ -51,6 +44,15 @@ pub fn start_server(db: Arc<Database>, state: Arc<Mutex<TrackerState>>, port: u1
 
             if method == "GET" && (path == "/" || path == "/index.html") {
                 respond_with(request, UI_HTML.to_string(), &b"text/html; charset=utf-8"[..]);
+                continue;
+            }
+
+            if method == "GET" && path == "/ui.css" {
+                respond_with(request, UI_CSS.to_string(), b"text/css; charset=utf-8");
+                continue;
+            }
+            if method == "GET" && path == "/ui.js" {
+                respond_with(request, UI_JS.to_string(), b"text/javascript; charset=utf-8");
                 continue;
             }
 

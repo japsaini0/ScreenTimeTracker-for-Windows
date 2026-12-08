@@ -1,32 +1,30 @@
 @echo off
-echo ========================================================
-echo   Screen Time Tracker (Rust) - Build Script
-echo ========================================================
-echo.
-
+setlocal
+title Build Screen Time Tracker
 set "PATH=%USERPROFILE%\.cargo\bin;%LOCALAPPDATA%\Microsoft\WinGet\Packages\BrechtSanders.WinLibs.POSIX.UCRT_Microsoft.Winget.Source_8wekyb3d8bbwe\mingw64\bin;%PATH%"
+set "DIST=%~dp0dist"
+set "EXE=%DIST%\ScreenTimeTracker_Rust.exe"
+set "STAGED=%DIST%\ScreenTimeTracker_%RANDOM%_%RANDOM%.building"
 
-cd /d "%~dp0\rust"
+echo Building Screen Time Tracker with the dark Activity overview dashboard...
+cargo build --release --locked --manifest-path "%~dp0rust\Cargo.toml" --target-dir "%~dp0rust\target"
+if errorlevel 1 goto failed
+if not exist "%DIST%\" mkdir "%DIST%"
+if not exist "%DIST%\" goto failed
 
-echo Building optimized release binary...
-cargo build --release
-
-if %errorlevel% neq 0 (
-    echo.
-    echo ERROR: Build failed.
-    pause
-    exit /b 1
+copy /b /y "%~dp0rust\target\release\screentime-tracker.exe" "%STAGED%" >nul
+if errorlevel 1 goto failed
+move /y "%STAGED%" "%EXE%" >nul
+if errorlevel 1 (
+    echo Could not replace the packaged app. If it is running, choose Quit from its tray menu and rebuild.
+    goto failed
 )
+echo Built "%EXE%"
+echo Double-click run_rust.bat to open Activity overview.
+exit /b 0
 
-echo.
-echo Copying binary to dist...
-if not exist "%~dp0\dist" mkdir "%~dp0\dist"
-copy /y "%~dp0\rust\target\release\screentime-tracker.exe" "%~dp0\dist\ScreenTimeTracker_Rust.exe"
-
-echo.
-echo ========================================================
-echo   Build Successful!
-echo   Executable: dist\ScreenTimeTracker_Rust.exe
-echo ========================================================
-echo.
-pause
+:failed
+if exist "%STAGED%" del /q "%STAGED%"
+echo Build failed.
+if /i not "%~1"=="--from-script" pause
+exit /b 1

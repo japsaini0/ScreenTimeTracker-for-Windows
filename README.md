@@ -2,6 +2,14 @@
 
 A lightweight Windows screen time tracker written in Rust with a system tray controller, SQLite persistence, and a local web dashboard.
 
+## Open the dashboard on Windows
+
+Double-click **run_rust.bat** in this folder. The charcoal **Activity overview** screen has a copper ring beside the screen time counter and Daily, Weekly, and Lifetime tabs. The launcher uses `dist\ScreenTimeTracker_Rust.exe`. You can also open that executable directly.
+
+Opening the new executable reuses a running Activity overview dashboard. If it finds the previous Rust dashboard, it asks that tracker to quit through its tray window and starts the new copy using the same screen time database.
+
+To update your **Desktop shortcut, Start Menu shortcut, and Windows startup copy**, run **install.bat** from this folder. To package changes you make to `rust/src/ui.html`, `ui.css`, or `ui.js`, run **build_rust.bat**.
+
 ## Features
 
 - Active foreground window and browser tab detection (categorizes desktop apps and websites).

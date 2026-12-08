@@ -13,7 +13,8 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW, GetCursorPos,
-    GetMessageW, InsertMenuW, LoadIconW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    FindWindowW, GetMessageW, InsertMenuW, LoadIconW, MessageBoxW, PostMessageW, PostQuitMessage,
+    RegisterClassW, RegisterWindowMessageW, MB_ICONWARNING, MB_OK,
     SetForegroundWindow, TrackPopupMenu, TranslateMessage, HICON, HMENU, IDI_APPLICATION,
     MF_BYPOSITION, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, TPM_BOTTOMALIGN,
     TPM_LEFTALIGN, WINDOW_EX_STYLE, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
@@ -29,6 +30,22 @@ const ID_OPEN: usize = 1001;
 const ID_STARTUP: usize = 1002;
 const ID_QUIT: usize = 1003;
 
+pub fn quit_previous_tracker() -> bool {
+    unsafe {
+        FindWindowW(w!("ScreenTimeTrackerTrayClass"), w!("ScreenTimeTrackerHidden"))
+            .and_then(|hwnd| PostMessageW(hwnd, WM_COMMAND, WPARAM(ID_QUIT), LPARAM(0)))
+            .is_ok()
+    }
+}
+
+pub fn show_launch_error(message: &str) {
+    log_debug(message);
+    let wide: Vec<u16> = message.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        let _ = MessageBoxW(None, PCWSTR(wide.as_ptr()), w!("Screen Time Tracker"), MB_OK | MB_ICONWARNING);
+    }
+}
+
 pub fn open_dashboard(port: u16) {
     let url = format!("http://127.0.0.1:{}", port);
     let edge_paths = [
@@ -41,7 +58,7 @@ pub fn open_dashboard(port: u16) {
         if std::path::Path::new(path).exists() {
             if Command::new(path)
                 .arg(format!("--app={}", url))
-                .arg("--window-size=540,840")
+                .arg("--window-size=1180,860")
                 .spawn()
                 .is_ok()
             {
