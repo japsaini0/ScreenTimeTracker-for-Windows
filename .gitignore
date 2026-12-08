@@ -1,0 +1,17 @@
+# Rust build artifacts
+rust/target/
+
+# PyInstaller build artifacts
+build/
+__pycache__/
+*.py[cod]
+
+# Local data and logs
+*.db
+*.db-wal
+*.db-shm
+*.log
+
+# OS files
+Thumbs.db
+.DS_Store
