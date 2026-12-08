@@ -21,7 +21,7 @@ A lightweight Windows screen time tracker written in Rust with a system tray con
 - `install.bat` - Installs to `%LOCALAPPDATA%\ScreenTimeTracker`, creates shortcuts, and configures auto-start
 - `run_rust.bat` - Launches `dist\ScreenTimeTracker_Rust.exe`
 - `uninstall.bat` - Removes installed files, shortcuts, and startup registration (with an option to keep data)
-- `*.py` / `build.bat` - Earlier Python/PyInstaller prototype sharing the same SQLite database schema
+- `python-version/` - Older Python/PySide6 prototype (not required for the Rust app; kept for reference)
 
 ## Build from Source
 
