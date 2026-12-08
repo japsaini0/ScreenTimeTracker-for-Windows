@@ -1,16 +1,45 @@
-﻿# SOT (Screen Time Tracker)
+# SOT (Screen Time Tracker)
 
-A lightweight Windows screen time tracker built with Python and PySide6, using SQLite for local persistence.
+A lightweight Windows screen time tracker written in Rust with a system tray controller, SQLite persistence, and a local web dashboard.
 
 ## Features
 
-- Tracks active foreground applications and browser tabs with automatic categorization.
-- Idle detection pauses tracking after keyboard/mouse inactivity.
-- System tray app with a dark-mode daily and weekly usage dashboard.
-- Local SQLite storage (`%APPDATA%\ScreenTimeTracker\screentime.db`).
+- Active foreground window and browser tab detection (categorizes desktop apps and websites).
+- Idle detection that pauses tracking after 2 minutes of keyboard/mouse inactivity.
+- System tray icon with live tooltip, dashboard launcher, Windows startup toggle, and quit menu.
+- Local web dashboard (`http://127.0.0.1:49222`) with:
+  - Daily, Weekly, and Lifetime views
+  - Always-visible summary strip for Lifetime Total, All-Time Daily Average, and 7-Day Daily Average
+  - 7-day and 12-week bar charts with daily-average reference lines
+  - Expandable per-app session details and weekly day-by-day breakdowns
+- Local SQLite storage (`%APPDATA%\ScreenTimeTracker\screentime.db`) using WAL mode.
 
-## Build & Install
+## Project Structure
 
-- Build executable: `build.bat` (outputs `dist\ScreenTimeTracker.exe`)
-- Install with shortcuts and startup entry: `install.bat`
-- Uninstall: `uninstall.bat`
+- `rust/` - Main Rust application (`rusqlite`, `tiny_http`, `windows`, `chrono`, `regex`)
+- `build_rust.bat` - Builds the release executable into `dist\ScreenTimeTracker_Rust.exe`
+- `install.bat` - Installs to `%LOCALAPPDATA%\ScreenTimeTracker`, creates shortcuts, and configures auto-start
+- `run_rust.bat` - Launches `dist\ScreenTimeTracker_Rust.exe`
+- `uninstall.bat` - Removes installed files, shortcuts, and startup registration (with an option to keep data)
+- `*.py` / `build.bat` - Earlier Python/PyInstaller prototype sharing the same SQLite database schema
+
+## Build from Source
+
+Requires Rust (`cargo` / `rustc`) on Windows (with MinGW-w64 `gcc`/`windres` or MSVC toolchain):
+
+```bat
+build_rust.bat
+```
+
+Or manually:
+
+```bat
+cd rust
+cargo build --release
+```
+
+The release executable is written to `rust\target\release\screentime-tracker.exe` (and copied to `dist\ScreenTimeTracker_Rust.exe` by `build_rust.bat`).
+
+## Install
+
+Run `install.bat` after building, or download the prebuilt `ScreenTimeTracker_Rust.exe` from the repository Releases page.
