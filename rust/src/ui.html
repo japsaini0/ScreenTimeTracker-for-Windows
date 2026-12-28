@@ -20,6 +20,7 @@
       <symbol id="arrow" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
       <symbol id="diagonal" viewBox="0 0 24 24"><path d="M5 17 18 4M8 4h10v10"/></symbol>
       <symbol id="sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></symbol>
+      <symbol id="trash" viewBox="0 0 24 24"><path d="M4 7h16M10 11v6m4-6v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v3"/></symbol>
     </defs>
   </svg>
   <header class="masthead">
@@ -87,9 +88,58 @@
       </button>
     </section>
     <section class="panel breakdown">
-      <div class="list-heading"><h2 id="breakdown-title">App breakdown</h2><span id="app-count"></span></div>
+      <div class="list-heading">
+        <h2 id="breakdown-title">App breakdown</h2>
+        <div class="list-actions">
+          <button id="delete-range-btn" class="range-delete-btn" onclick="openDeleteRangeDialog()" title="Delete recorded entries in a time range">
+            <svg class="icon" aria-hidden="true"><use href="#trash"/></svg> Delete range
+          </button>
+          <span id="app-count"></span>
+        </div>
+      </div>
       <div id="app-list"></div>
     </section>
   </main>
+  <dialog id="confirm-dialog" class="modal" aria-labelledby="confirm-title">
+    <form method="dialog" class="modal-card">
+      <h3 id="confirm-title">Delete entry?</h3>
+      <p id="confirm-body" class="modal-body"></p>
+      <div class="modal-actions">
+        <button type="button" class="btn-secondary" onclick="closeConfirmDialog()">Cancel</button>
+        <button type="button" id="confirm-delete-btn" class="btn-danger" onclick="executePendingDelete()">Delete</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="range-dialog" class="modal" aria-labelledby="range-title">
+    <form method="dialog" class="modal-card">
+      <h3 id="range-title">Delete a time range</h3>
+      <p class="modal-body">Remove recorded entries within a specific window. Deleted entries are permanently removed from the database.</p>
+      <div class="preset-row">
+        <button type="button" class="preset-btn" onclick="applyRangePreset('15m')">Last 15m</button>
+        <button type="button" class="preset-btn" onclick="applyRangePreset('30m')">Last 30m</button>
+        <button type="button" class="preset-btn" onclick="applyRangePreset('1h')">Last 1h</button>
+        <button type="button" class="preset-btn" onclick="applyRangePreset('day')">Selected day</button>
+      </div>
+      <div class="field-grid">
+        <label class="field">
+          <span>From</span>
+          <input id="range-start" type="datetime-local" onchange="previewDeleteRange()">
+        </label>
+        <label class="field">
+          <span>To</span>
+          <input id="range-end" type="datetime-local" onchange="previewDeleteRange()">
+        </label>
+      </div>
+      <label class="check-field">
+        <input id="range-browsers-only" type="checkbox" checked onchange="previewDeleteRange()">
+        <span>Browser / website entries only (keep desktop apps)</span>
+      </label>
+      <div id="range-preview" class="range-preview">Select a time range to preview.</div>
+      <div class="modal-actions">
+        <button type="button" class="btn-secondary" onclick="closeRangeDialog()">Cancel</button>
+        <button type="button" id="range-delete-confirm-btn" class="btn-danger" onclick="executeDeleteRange()" disabled>Delete entries</button>
+      </div>
+    </form>
+  </dialog>
 </body>
 </html>

@@ -8,7 +8,7 @@ use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, Utc};
 use rusqlite::{params, Connection, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::smart_detect::get_category_color;
+use crate::smart_detect::{get_category_color, is_browser};
 
 pub fn get_db_path() -> PathBuf {
     let app_data = env::var("APPDATA")
@@ -30,10 +30,19 @@ pub struct AppBreakdown {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionDetail {
+    pub id: i64,
     pub title: String,
     pub start: String,
     pub end: String,
     pub duration: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeleteResult {
+    pub deleted_sessions: usize,
+    pub deleted_seconds: f64,
+    pub affected_dates: usize,
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -425,21 +434,22 @@ impl Database {
     pub fn get_app_sessions(&self, date_str: &str, display_name: &str) -> Vec<SessionDetail> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = match conn.prepare(
-            "SELECT window_title, start_time, end_time, duration_seconds
+            "SELECT id, window_title, start_time, end_time, duration_seconds
              FROM sessions
              WHERE date = ?1 AND display_name = ?2
              ORDER BY start_time DESC
-             LIMIT 15",
+             LIMIT 50",
         ) {
             Ok(s) => s,
             Err(_) => return Vec::new(),
         };
 
         let rows = stmt.query_map(params![date_str, display_name], |row| {
-            let title: Option<String> = row.get(0)?;
-            let start_ts: f64 = row.get(1)?;
-            let end_ts: Option<f64> = row.get(2)?;
-            let duration: Option<f64> = row.get(3)?;
+            let id: i64 = row.get(0)?;
+            let title: Option<String> = row.get(1)?;
+            let start_ts: f64 = row.get(2)?;
+            let end_ts: Option<f64> = row.get(3)?;
+            let duration: Option<f64> = row.get(4)?;
 
             let start_dt = DateTime::<Utc>::from_timestamp(start_ts as i64, 0)
                 .map(|dt| dt.with_timezone(&Local).format("%I:%M %p").to_string())
@@ -453,6 +463,7 @@ impl Database {
             };
 
             Ok(SessionDetail {
+                id,
                 title: title.unwrap_or_default(),
                 start: start_dt,
                 end: end_dt,
@@ -464,6 +475,267 @@ impl Database {
             Ok(iter) => iter.filter_map(|r| r.ok()).collect(),
             Err(_) => Vec::new(),
         }
+    }
+
+    fn rebuild_summary_dates_tx(tx: &rusqlite::Transaction<'_>, dates: &HashSet<String>) -> Result<()> {
+        for date_str in dates {
+            tx.execute(
+                "DELETE FROM daily_summary WHERE date = ?1",
+                params![date_str],
+            )?;
+            tx.execute(
+                "INSERT INTO daily_summary (date, display_name, total_seconds, category)
+                 SELECT date, display_name, SUM(duration_seconds), category
+                 FROM sessions
+                 WHERE date = ?1 AND duration_seconds > 0
+                 GROUP BY date, display_name",
+                params![date_str],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn vacuum_best_effort(conn: &Connection) {
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
+    }
+
+    pub fn delete_session(&self, session_id: i64) -> Result<DeleteResult> {
+        let mut conn = self.conn.lock().unwrap();
+        let meta: Option<(String, f64)> = conn
+            .query_row(
+                "SELECT date, COALESCE(duration_seconds, 0) FROM sessions WHERE id = ?1",
+                params![session_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .ok();
+
+        let Some((date_str, secs)) = meta else {
+            return Ok(DeleteResult {
+                deleted_sessions: 0,
+                deleted_seconds: 0.0,
+                affected_dates: 0,
+                dry_run: false,
+            });
+        };
+
+        let tx = conn.transaction()?;
+        let deleted = tx.execute("DELETE FROM sessions WHERE id = ?1", params![session_id])?;
+        let mut dates = HashSet::new();
+        dates.insert(date_str);
+        Self::rebuild_summary_dates_tx(&tx, &dates)?;
+        tx.commit()?;
+        Self::vacuum_best_effort(&conn);
+
+        Ok(DeleteResult {
+            deleted_sessions: deleted,
+            deleted_seconds: secs,
+            affected_dates: dates.len(),
+            dry_run: false,
+        })
+    }
+
+    pub fn delete_app(
+        &self,
+        display_name: &str,
+        start_date: Option<&str>,
+        end_date: Option<&str>,
+    ) -> Result<DeleteResult> {
+        let mut conn = self.conn.lock().unwrap();
+        let mut affected_dates = HashSet::new();
+        let mut deleted_seconds = 0.0;
+        let mut session_count = 0usize;
+
+        let (sess_sql, sum_sql, use_range) = match (start_date, end_date) {
+            (Some(_), Some(_)) => (
+                "SELECT date, COALESCE(duration_seconds, 0) FROM sessions
+                 WHERE display_name = ?1 AND date >= ?2 AND date <= ?3",
+                "SELECT date, COALESCE(total_seconds, 0) FROM daily_summary
+                 WHERE display_name = ?1 AND date >= ?2 AND date <= ?3",
+                true,
+            ),
+            _ => (
+                "SELECT date, COALESCE(duration_seconds, 0) FROM sessions WHERE display_name = ?1",
+                "SELECT date, COALESCE(total_seconds, 0) FROM daily_summary WHERE display_name = ?1",
+                false,
+            ),
+        };
+
+        {
+            let mut stmt = conn.prepare(sess_sql)?;
+            let mut collect_row = |row: &rusqlite::Row<'_>| -> Result<(String, f64)> {
+                Ok((row.get(0)?, row.get(1)?))
+            };
+            let rows: Vec<(String, f64)> = if use_range {
+                stmt.query_map(
+                    params![display_name, start_date.unwrap(), end_date.unwrap()],
+                    &mut collect_row,
+                )?
+                .filter_map(|r| r.ok())
+                .collect()
+            } else {
+                stmt.query_map(params![display_name], &mut collect_row)?
+                    .filter_map(|r| r.ok())
+                    .collect()
+            };
+            for (d, s) in rows {
+                affected_dates.insert(d);
+                deleted_seconds += s;
+                session_count += 1;
+            }
+        }
+
+        // Also handle summary-only legacy dates that have no rows in sessions.
+        let mut summary_only_dates = HashSet::new();
+        {
+            let mut stmt = conn.prepare(sum_sql)?;
+            let mut collect_row = |row: &rusqlite::Row<'_>| -> Result<(String, f64)> {
+                Ok((row.get(0)?, row.get(1)?))
+            };
+            let rows: Vec<(String, f64)> = if use_range {
+                stmt.query_map(
+                    params![display_name, start_date.unwrap(), end_date.unwrap()],
+                    &mut collect_row,
+                )?
+                .filter_map(|r| r.ok())
+                .collect()
+            } else {
+                stmt.query_map(params![display_name], &mut collect_row)?
+                    .filter_map(|r| r.ok())
+                    .collect()
+            };
+            for (d, s) in rows {
+                if !affected_dates.contains(&d) {
+                    summary_only_dates.insert(d);
+                    deleted_seconds += s;
+                }
+            }
+        }
+
+        if session_count == 0 && summary_only_dates.is_empty() {
+            return Ok(DeleteResult {
+                deleted_sessions: 0,
+                deleted_seconds: 0.0,
+                affected_dates: 0,
+                dry_run: false,
+            });
+        }
+
+        let tx = conn.transaction()?;
+        let deleted = if use_range {
+            let s = start_date.unwrap();
+            let e = end_date.unwrap();
+            let n = tx.execute(
+                "DELETE FROM sessions WHERE display_name = ?1 AND date >= ?2 AND date <= ?3",
+                params![display_name, s, e],
+            )?;
+            tx.execute(
+                "DELETE FROM daily_summary WHERE display_name = ?1 AND date >= ?2 AND date <= ?3",
+                params![display_name, s, e],
+            )?;
+            n
+        } else {
+            let n = tx.execute(
+                "DELETE FROM sessions WHERE display_name = ?1",
+                params![display_name],
+            )?;
+            tx.execute(
+                "DELETE FROM daily_summary WHERE display_name = ?1",
+                params![display_name],
+            )?;
+            n
+        };
+
+        // Rebuild only dates that actually had session rows, preserving summary-only legacy dates.
+        let mut rebuild_dates = HashSet::new();
+        for d in &affected_dates {
+            let remaining: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM sessions WHERE date = ?1",
+                    params![d],
+                    |row| row.get(0),
+                )
+                .unwrap_or(0);
+            if remaining > 0 {
+                rebuild_dates.insert(d.clone());
+            } else {
+                tx.execute("DELETE FROM daily_summary WHERE date = ?1", params![d])?;
+            }
+        }
+        Self::rebuild_summary_dates_tx(&tx, &rebuild_dates)?;
+        tx.commit()?;
+        Self::vacuum_best_effort(&conn);
+
+        let all_dates_count = affected_dates.len() + summary_only_dates.len();
+        Ok(DeleteResult {
+            deleted_sessions: deleted,
+            deleted_seconds,
+            affected_dates: all_dates_count,
+            dry_run: false,
+        })
+    }
+
+    pub fn delete_time_range(
+        &self,
+        start_ts: f64,
+        end_ts: f64,
+        browsers_only: bool,
+        dry_run: bool,
+    ) -> Result<DeleteResult> {
+        let mut conn = self.conn.lock().unwrap();
+        let mut matched_ids = Vec::new();
+        let mut affected_dates = HashSet::new();
+        let mut deleted_seconds = 0.0;
+
+        {
+            let mut stmt = conn.prepare(
+                "SELECT id, date, app_name, COALESCE(duration_seconds, 0)
+                 FROM sessions
+                 WHERE start_time <= ?2 AND COALESCE(end_time, start_time + COALESCE(duration_seconds, 0)) >= ?1",
+            )?;
+            let rows = stmt.query_map(params![start_ts, end_ts], |row| {
+                let id: i64 = row.get(0)?;
+                let date: String = row.get(1)?;
+                let app: String = row.get(2)?;
+                let dur: f64 = row.get(3)?;
+                Ok((id, date, app, dur))
+            })?;
+            for (id, date, app, dur) in rows.flatten() {
+                if browsers_only && !is_browser(&app) {
+                    continue;
+                }
+                matched_ids.push(id);
+                affected_dates.insert(date);
+                deleted_seconds += dur;
+            }
+        }
+
+        if dry_run || matched_ids.is_empty() {
+            return Ok(DeleteResult {
+                deleted_sessions: matched_ids.len(),
+                deleted_seconds,
+                affected_dates: affected_dates.len(),
+                dry_run,
+            });
+        }
+
+        let tx = conn.transaction()?;
+        for chunk in matched_ids.chunks(400) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let sql = format!("DELETE FROM sessions WHERE id IN ({})", placeholders);
+            let params_vec: Vec<&dyn rusqlite::ToSql> =
+                chunk.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
+            tx.execute(&sql, params_vec.as_slice())?;
+        }
+        Self::rebuild_summary_dates_tx(&tx, &affected_dates)?;
+        tx.commit()?;
+        Self::vacuum_best_effort(&conn);
+
+        Ok(DeleteResult {
+            deleted_sessions: matched_ids.len(),
+            deleted_seconds,
+            affected_dates: affected_dates.len(),
+            dry_run: false,
+        })
     }
 
     pub fn get_weekly_data(&self, today: NaiveDate, live_today_total: f64) -> Vec<DayTotal> {
@@ -940,5 +1212,56 @@ mod tests {
         let today_bd = db.get_daily_breakdown_for_today("2026-12-08", "2026-12-08");
         assert_eq!(today_bd.len(), 1);
         assert_eq!(today_bd[0].name, "VS Code");
+    }
+
+    #[test]
+    fn deletes_session_app_and_time_range_and_rebuilds_summary() {
+        let db = Database::from_connection(Connection::open_in_memory().unwrap()).unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute_batch(
+                "INSERT INTO sessions (id, date, app_name, display_name, window_title, start_time, end_time, duration_seconds, category) VALUES
+                 (1, '2026-12-24', 'chrome.exe', 'Site A', 'Site A - Google Chrome', 1000.0, 1100.0, 100.0, 'Browsing'),
+                 (2, '2026-12-24', 'chrome.exe', 'Site A', 'Site A - Google Chrome', 1200.0, 1300.0, 100.0, 'Browsing'),
+                 (3, '2026-12-24', 'chrome.exe', 'Site B', 'Site B - Google Chrome', 1400.0, 1550.0, 150.0, 'Browsing'),
+                 (4, '2026-12-24', 'code.exe', 'VS Code', 'main.rs', 1450.0, 1650.0, 200.0, 'Development'),
+                 (5, '2026-12-23', 'chrome.exe', 'Site A', 'Site A - Google Chrome', 500.0, 560.0, 60.0, 'Browsing');
+                 INSERT INTO daily_summary (date, display_name, total_seconds, category) VALUES
+                 ('2026-12-24', 'Site A', 200.0, 'Browsing'),
+                 ('2026-12-24', 'Site B', 150.0, 'Browsing'),
+                 ('2026-12-24', 'VS Code', 200.0, 'Development'),
+                 ('2026-12-23', 'Site A', 60.0, 'Browsing');",
+            )
+            .unwrap();
+        }
+
+        // Delete a single session
+        let res = db.delete_session(1).unwrap();
+        assert_eq!(res.deleted_sessions, 1);
+        assert!((db.get_daily_total("2026-12-24") - 450.0).abs() < 1e-6);
+
+        // Dry-run range delete with browsers_only=true skips VS Code (id=4)
+        let preview = db.delete_time_range(1350.0, 1700.0, true, true).unwrap();
+        assert_eq!(preview.deleted_sessions, 1);
+        assert!(preview.dry_run);
+        assert!((db.get_daily_total("2026-12-24") - 450.0).abs() < 1e-6);
+
+        // Commit range delete with browsers_only=true
+        let range_res = db.delete_time_range(1350.0, 1700.0, true, false).unwrap();
+        assert_eq!(range_res.deleted_sessions, 1);
+        assert!((db.get_daily_total("2026-12-24") - 300.0).abs() < 1e-6);
+
+        // Delete Site A on 2026-12-24 only (keeps 2026-12-23)
+        let app_day = db
+            .delete_app("Site A", Some("2026-12-24"), Some("2026-12-24"))
+            .unwrap();
+        assert_eq!(app_day.deleted_sessions, 1);
+        assert!((db.get_daily_total("2026-12-24") - 200.0).abs() < 1e-6);
+        assert!((db.get_daily_total("2026-12-23") - 60.0).abs() < 1e-6);
+
+        // Delete Site A across lifetime (removes 2026-12-23 and clears summary row)
+        let app_all = db.delete_app("Site A", None, None).unwrap();
+        assert_eq!(app_all.deleted_sessions, 1);
+        assert!((db.get_daily_total("2026-12-23") - 0.0).abs() < 1e-6);
     }
 }

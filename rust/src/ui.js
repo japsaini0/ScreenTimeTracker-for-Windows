@@ -28,7 +28,9 @@ function escapeHtml(str) {
 let currentMode = 'daily'; // 'daily' | 'weekly' | 'lifetime'
 let todayDate = getLocalDateStr();
 let currentDate = todayDate;
+let currentWeekStart = shiftDateStr(todayDate, -6);
 let currentWeekEnd = todayDate;
+let pendingDeleteAction = null;
 
 let liveBaseTotal = 0;
 let liveSessionStart = 0;
@@ -304,6 +306,7 @@ async function loadWeeklyView(endDateStr) {
     const week = await res.json();
     if (currentMode !== 'weekly' || currentWeekEnd !== endDateStr) return;
 
+    currentWeekStart = week.start_date;
     document.getElementById('date-display').textContent =
       formatRangeDisplay(week.start_date, week.end_date);
 
@@ -494,12 +497,45 @@ async function loadDetails(drawer, mode, date, name) {
     if (!res.ok) throw Error('Details unavailable');
     const data = await res.json();
     const entries = daily ? data : data.filter(day => day.seconds > 0);
-    drawer.innerHTML = entries.map(entry => `
-      <div class="session-item">
-        <span class="session-title">${escapeHtml(daily ? entry.title || 'Active window' : entry.day)}</span>
-        <span>${formatTimeFull(daily ? entry.duration : entry.seconds)}</span>
-        ${daily ? '<span class="session-range">' + escapeHtml(entry.start) + ' – ' + escapeHtml(entry.end) + '</span>' : ''}
-      </div>`).join('');
+    drawer.replaceChildren();
+    entries.forEach(entry => {
+      const item = document.createElement('div');
+      item.className = 'session-item';
+      const titleEl = document.createElement('span');
+      titleEl.className = 'session-title';
+      titleEl.textContent = daily ? (entry.title || 'Active window') : entry.day;
+      const durEl = document.createElement('span');
+      durEl.textContent = formatTimeFull(daily ? entry.duration : entry.seconds);
+      item.appendChild(titleEl);
+      item.appendChild(durEl);
+      if (daily) {
+        const rangeEl = document.createElement('span');
+        rangeEl.className = 'session-range';
+        rangeEl.textContent = `${entry.start} – ${entry.end}`;
+        item.appendChild(rangeEl);
+        if (entry.id != null) {
+          const delBtn = document.createElement('button');
+          delBtn.type = 'button';
+          delBtn.className = 'session-delete-btn';
+          delBtn.title = 'Delete this session';
+          delBtn.setAttribute('aria-label', 'Delete this session');
+          delBtn.innerHTML = '<svg class="icon" aria-hidden="true"><use href="#trash"/></svg>';
+          delBtn.addEventListener('click', (ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            openConfirmDialog(
+              'Delete session?',
+              `Remove "${entry.title || name}" (${entry.start} – ${entry.end}, ${formatTimeFull(entry.duration)}) from ${date}?`,
+              async () => {
+                await postDelete('/api/delete/session', { id: entry.id });
+              }
+            );
+          });
+          item.appendChild(delBtn);
+        }
+      }
+      drawer.appendChild(item);
+    });
     if (!entries.length) drawer.textContent = daily ? 'No session details available.' : 'No daily entries recorded.';
   } catch {
     drawer.textContent = 'Couldn’t load details. Close and reopen to retry.';
@@ -549,10 +585,179 @@ function renderApps(apps, mode, date) {
       <span class="category">${escapeHtml(app.category)}</span>
       <span class="share"><span class="track"><i style="width:${pct}%"></i></span>${pct.toFixed(1)}%</span>
       <span class="duration">${formatTime(app.seconds)}${avg}</span>
-      ${expandable ? '<i class="disclose" aria-hidden="true"></i>' : ''}`;
+      ${expandable ? '<i class="disclose" aria-hidden="true"></i>' : ''}
+      <button type="button" class="row-delete-btn" title="Delete ${escapeHtml(app.name)}" aria-label="Delete ${escapeHtml(app.name)}">
+        <svg class="icon" aria-hidden="true"><use href="#trash"/></svg>
+      </button>`;
+    const delBtn = row.firstElementChild.querySelector('.row-delete-btn');
+    delBtn.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const scope = mode === 'daily'
+        ? date
+        : (mode === 'weekly' ? `${currentWeekStart} to ${date}` : 'all recorded history');
+      const payload = mode === 'daily'
+        ? { app: app.name, mode: 'daily', date }
+        : (mode === 'weekly'
+          ? { app: app.name, mode: 'weekly', start_date: currentWeekStart, end_date: date }
+          : { app: app.name, mode: 'lifetime' });
+      openConfirmDialog(
+        `Delete "${app.name}"?`,
+        `Remove all recorded time for "${app.name}" (${formatTime(app.seconds)}) from ${scope}?`,
+        async () => {
+          await postDelete('/api/delete/app', payload);
+        }
+      );
+    });
     if (list.children[index] !== row) list.insertBefore(row, list.children[index] || null);
   });
   while (list.children.length > apps.length) list.lastElementChild.remove();
+}
+
+async function postDelete(endpoint, payload) {
+  const res = await fetch(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || 'Delete failed');
+  return data;
+}
+
+function openConfirmDialog(title, body, action) {
+  pendingDeleteAction = action;
+  document.getElementById('confirm-title').textContent = title;
+  document.getElementById('confirm-body').textContent = body;
+  const btn = document.getElementById('confirm-delete-btn');
+  btn.disabled = false;
+  btn.textContent = 'Delete';
+  const dialog = document.getElementById('confirm-dialog');
+  if (!dialog.open) dialog.showModal();
+}
+
+function closeConfirmDialog() {
+  pendingDeleteAction = null;
+  const dialog = document.getElementById('confirm-dialog');
+  if (dialog.open) dialog.close();
+}
+
+async function executePendingDelete() {
+  if (!pendingDeleteAction) return;
+  const btn = document.getElementById('confirm-delete-btn');
+  btn.disabled = true;
+  btn.textContent = 'Deleting…';
+  try {
+    await pendingDeleteAction();
+    closeConfirmDialog();
+    await Promise.all([loadStatus(), refreshActiveMode()]);
+    if (currentMode === 'daily') {
+      document.querySelectorAll('#app-list details.app-row[open]').forEach(row => {
+        const drawer = row.querySelector('.session-drawer');
+        if (drawer) loadDetails(drawer, 'daily', currentDate, row.dataset.app);
+      });
+    }
+  } catch (e) {
+    document.getElementById('confirm-body').textContent = `Could not delete: ${e.message}`;
+    btn.disabled = false;
+    btn.textContent = 'Delete';
+  }
+}
+
+function toDatetimeLocalValue(d) {
+  const pad = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function openDeleteRangeDialog() {
+  applyRangePreset('30m');
+  const dialog = document.getElementById('range-dialog');
+  if (!dialog.open) dialog.showModal();
+}
+
+function closeRangeDialog() {
+  const dialog = document.getElementById('range-dialog');
+  if (dialog.open) dialog.close();
+}
+
+function applyRangePreset(preset) {
+  const now = new Date();
+  let start, end = now;
+  if (preset === '15m') {
+    start = new Date(now.getTime() - 15 * 60 * 1000);
+  } else if (preset === '30m') {
+    start = new Date(now.getTime() - 30 * 60 * 1000);
+  } else if (preset === '1h') {
+    start = new Date(now.getTime() - 60 * 60 * 1000);
+  } else {
+    const base = parseLocalDate(currentMode === 'daily' ? currentDate : todayDate);
+    start = new Date(base.getFullYear(), base.getMonth(), base.getDate(), 0, 0);
+    end = new Date(base.getFullYear(), base.getMonth(), base.getDate(), 23, 59);
+  }
+  document.getElementById('range-start').value = toDatetimeLocalValue(start);
+  document.getElementById('range-end').value = toDatetimeLocalValue(end);
+  previewDeleteRange();
+}
+
+function getRangePayload(dryRun) {
+  const sVal = document.getElementById('range-start').value;
+  const eVal = document.getElementById('range-end').value;
+  if (!sVal || !eVal) return null;
+  const sMs = new Date(sVal).getTime();
+  const eMs = new Date(eVal).getTime();
+  if (!Number.isFinite(sMs) || !Number.isFinite(eMs) || eMs < sMs) return null;
+  return {
+    start_ts: sMs / 1000,
+    end_ts: (eMs / 1000) + 59.999,
+    browsers_only: document.getElementById('range-browsers-only').checked,
+    dry_run: dryRun,
+  };
+}
+
+async function previewDeleteRange() {
+  const preview = document.getElementById('range-preview');
+  const btn = document.getElementById('range-delete-confirm-btn');
+  const payload = getRangePayload(true);
+  if (!payload) {
+    preview.textContent = 'Pick a valid start and end time.';
+    btn.disabled = true;
+    return;
+  }
+  preview.textContent = 'Counting matching entries…';
+  btn.disabled = true;
+  try {
+    const data = await postDelete('/api/delete/range', payload);
+    if (data.deleted_sessions > 0) {
+      const label = data.deleted_sessions === 1 ? 'session' : 'sessions';
+      preview.textContent = `Will delete ${data.deleted_sessions} ${label} (${formatTimeFull(data.deleted_seconds)}) across ${data.affected_dates} ${data.affected_dates === 1 ? 'day' : 'days'}.`;
+      btn.disabled = false;
+    } else {
+      preview.textContent = 'No matching entries in this time range.';
+      btn.disabled = true;
+    }
+  } catch (e) {
+    preview.textContent = `Preview failed: ${e.message}`;
+    btn.disabled = true;
+  }
+}
+
+async function executeDeleteRange() {
+  const payload = getRangePayload(false);
+  if (!payload) return;
+  const btn = document.getElementById('range-delete-confirm-btn');
+  const preview = document.getElementById('range-preview');
+  btn.disabled = true;
+  btn.textContent = 'Deleting…';
+  try {
+    await postDelete('/api/delete/range', payload);
+    closeRangeDialog();
+    await Promise.all([loadStatus(), refreshActiveMode()]);
+  } catch (e) {
+    preview.textContent = `Could not delete: ${e.message}`;
+    btn.disabled = false;
+  } finally {
+    btn.textContent = 'Delete entries';
+  }
 }
 
 function updateLiveTick() {

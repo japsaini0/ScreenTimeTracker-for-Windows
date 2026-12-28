@@ -10,6 +10,8 @@ pub struct WebsiteRule {
 
 static WEBSITE_RULES: OnceLock<Vec<WebsiteRule>> = OnceLock::new();
 static BROWSER_SUFFIX_RE: OnceLock<Regex> = OnceLock::new();
+static PRIVATE_TITLE_RE: OnceLock<Vec<Regex>> = OnceLock::new();
+static TOR_WORD_RE: OnceLock<Regex> = OnceLock::new();
 
 fn get_website_rules() -> &'static Vec<WebsiteRule> {
     WEBSITE_RULES.get_or_init(|| {
@@ -140,7 +142,58 @@ pub fn is_browser(process_name: &str) -> bool {
             | "safari.exe"
             | "iexplore.exe"
             | "chromium.exe"
+            | "comet.exe"
     )
+}
+
+fn get_private_title_patterns() -> &'static Vec<Regex> {
+    PRIVATE_TITLE_RE.get_or_init(|| {
+        [
+            r"(?i)\bnew incognito tab\b",
+            r"(?i)\byou['’]ve gone incognito\b",
+            r"(?i)\bnew inprivate tab\b",
+            r"(?i)\[inprivate\]",
+            r"(?i)\[incognito\]",
+            r"(?i)\(incognito\)\s*$",
+            r"(?i)\(inprivate\)\s*$",
+            r"(?i)\(private\)\s*$",
+            r"(?i)\(private with tor\)\s*$",
+            r"(?i)\(tor\)\s*$",
+            r"(?i)\s[-—–|•]\s*incognito(\s*[-—–|•]|$)",
+            r"(?i)\s[-—–|•]\s*inprivate(\s*[-—–|•]|$)",
+            r"(?i)\s[-—–|•]\s*private browsing(\s*[-—–|•]|$)",
+            r"(?i)\(private browsing\)\s*$",
+            r"(?i)^private browsing(\s*[-—–|•]|$)",
+            r"(?i)\bnew private (tab|window)\b",
+            r"(?i)\bprivate window with tor\b",
+            r"(?i)\bprivate browsing\s*[-—–|•]\s*mozilla firefox",
+            r"(?i)\bwith tor\s*[-—–|•]\s*brave",
+            r"(?i)\byou['’]re browsing privately\b",
+            r"(?i)\binprivate browsing\s*$",
+        ]
+        .into_iter()
+        .filter_map(|pat| Regex::new(pat).ok())
+        .collect()
+    })
+}
+
+pub fn is_private_browsing_title(process_name: &str, window_title: &str) -> bool {
+    if !is_browser(process_name) {
+        return false;
+    }
+    get_private_title_patterns()
+        .iter()
+        .any(|re| re.is_match(window_title))
+}
+
+pub fn is_private_avatar_label(label: &str) -> bool {
+    let lower = label.to_lowercase();
+    if lower.contains("incognito") || lower.contains("inprivate") || lower.contains("private") {
+        return true;
+    }
+    TOR_WORD_RE
+        .get_or_init(|| Regex::new(r"(?i)\btor\b").unwrap())
+        .is_match(label)
 }
 
 pub fn detect_app(process_name: &str, window_title: &str) -> (String, String) {
@@ -275,5 +328,102 @@ pub fn get_category_color(category: &str) -> &'static str {
         "System" => "#78909C",
         "Utilities" => "#90A4AE",
         _ => "#546E7A",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_private_browser_titles_without_false_positives() {
+        assert!(is_private_browsing_title(
+            "chrome.exe",
+            "New Incognito Tab - Google Chrome"
+        ));
+        assert!(is_private_browsing_title(
+            "chrome.exe",
+            "New Incognito Tab - Chromium"
+        ));
+        assert!(is_private_browsing_title(
+            "chrome.exe",
+            "Example - Google Chrome (Incognito)"
+        ));
+        assert!(is_private_browsing_title(
+            "msedge.exe",
+            "about:blank - [InPrivate] - Microsoft\u{200b} Edge Beta"
+        ));
+        assert!(is_private_browsing_title(
+            "msedge.exe",
+            "New InPrivate tab - Personal - Microsoft Edge"
+        ));
+        assert!(is_private_browsing_title(
+            "firefox.exe",
+            "Example — Private Browsing"
+        ));
+        assert!(is_private_browsing_title(
+            "firefox.exe",
+            "Mozilla Firefox — Private Browsing"
+        ));
+        assert!(is_private_browsing_title(
+            "brave.exe",
+            "New Private Tab - Brave"
+        ));
+        assert!(is_private_browsing_title(
+            "brave.exe",
+            "Private Window with Tor - Brave"
+        ));
+
+        assert!(is_private_browsing_title(
+            "brave.exe",
+            "TestSite - Brave (Private)"
+        ));
+        assert!(is_private_browsing_title(
+            "msedge.exe",
+            "TestSite - Microsoft Edge Beta (InPrivate)"
+        ));
+        assert!(is_private_browsing_title(
+            "comet.exe",
+            "New Incognito Tab - Comet"
+        ));
+
+        // Normal browser pages mentioning incognito/private in page title should not trigger title check.
+        assert!(!is_private_browsing_title(
+            "chrome.exe",
+            "Incognito - Google Chrome"
+        ));
+        assert!(!is_private_browsing_title(
+            "chrome.exe",
+            "Diary (Private) - Google Chrome"
+        ));
+        assert!(!is_private_browsing_title(
+            "chrome.exe",
+            "What is Private Browsing? - Wikipedia - Google Chrome"
+        ));
+        assert!(!is_private_browsing_title(
+            "msedge.exe",
+            "How InPrivate mode works - Microsoft Edge"
+        ));
+        // Non-browser apps should never trigger browser private detection.
+        assert!(!is_private_browsing_title(
+            "code.exe",
+            "New Incognito Tab - Visual Studio Code"
+        ));
+    }
+
+    #[test]
+    fn detects_private_avatar_button_labels() {
+        assert!(is_private_avatar_label("Incognito"));
+        assert!(is_private_avatar_label("InPrivate browsing"));
+        assert!(is_private_avatar_label("You're Private"));
+        assert!(is_private_avatar_label("Private"));
+        assert!(is_private_avatar_label("Private with Tor"));
+        assert!(is_private_avatar_label("Tor"));
+
+        assert!(!is_private_avatar_label("Sign in to Chrome?"));
+        assert!(!is_private_avatar_label("Profile 1"));
+        assert!(!is_private_avatar_label("You"));
+        assert!(!is_private_avatar_label("Victor"));
+        assert!(!is_private_avatar_label("Editor"));
     }
 }
